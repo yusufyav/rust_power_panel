@@ -1,59 +1,92 @@
 mod diagnostics;
 mod gpu;
+mod sampler;
 mod sensors;
 mod types;
 mod ui;
 
-use gtk4::glib;
+use std::process::ExitCode;
 use std::time::Duration;
 
+#[cfg(feature = "gui")]
 pub(crate) const APP_ID: &str = "com.github.yusufyav.power_panel";
 
 const DEFAULT_INTERVAL_SECS: f64 = 2.0;
 const MIN_INTERVAL_SECS: f64 = 0.1;
 const MAX_INTERVAL_SECS: f64 = 3600.0;
 
-fn main() -> glib::ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+fn main() -> ExitCode {
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os() {
+        match arg.into_string() {
+            Ok(a) => args.push(a),
+            Err(raw) => {
+                eprintln!(
+                    "❌ Geçersiz (UTF-8 olmayan) parametre: {}",
+                    raw.to_string_lossy()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let (args, interval) = strip_interval_args(&args);
+
+    if args.len() > 2 {
+        eprintln!("❌ Fazladan parametre: {}", args[2..].join(" "));
+        eprintln!("Yardım için: {} --help", args[0]);
+        return ExitCode::FAILURE;
+    }
 
     if args.len() > 1 {
         match args[1].as_str() {
             "--help" | "-h" => {
                 print_help();
-                return glib::ExitCode::SUCCESS;
+                return ExitCode::SUCCESS;
             }
             "--cli" => {
-                ui::run_cli_mode(interval);
-                return glib::ExitCode::SUCCESS;
+                return ui::run_cli_mode(interval);
             }
             "--tui" => {
-                ui::run_tui_mode(interval);
-                return glib::ExitCode::SUCCESS;
+                return ui::run_tui_mode(interval);
             }
             "--gui2" => {
-                return ui::run_gui2(interval, &args);
+                return run_gui_mode(true, interval, &args);
             }
             "--debug" => {
                 let rapl_path = sensors::find_rapl_path();
                 let gpu = gpu::detect_gpu();
-                diagnostics::run_diagnostics(&rapl_path, &gpu);
-                return glib::ExitCode::SUCCESS;
+                diagnostics::run_diagnostics(rapl_path, &gpu);
+                return ExitCode::SUCCESS;
             }
             "--version" | "-v" => {
                 println!("PowerPanel v0.1.0");
                 println!("Minimal power monitoring tool for Linux");
-                return glib::ExitCode::SUCCESS;
+                return ExitCode::SUCCESS;
             }
             _ => {
                 eprintln!("❌ Bilinmeyen parametre: {}", args[1]);
                 eprintln!("Yardım için: {} --help", args[0]);
-                return glib::ExitCode::FAILURE;
+                return ExitCode::FAILURE;
             }
         }
     }
 
-    ui::run_gui(interval, &args)
+    run_gui_mode(false, interval, &args)
+}
+
+#[cfg(feature = "gui")]
+fn run_gui_mode(gui2: bool, interval: Duration, args: &[String]) -> ExitCode {
+    if gui2 {
+        ui::run_gui2(interval, args).into()
+    } else {
+        ui::run_gui(interval, args).into()
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_gui_mode(_gui2: bool, _interval: Duration, _args: &[String]) -> ExitCode {
+    eprintln!("❌ Bu binary GUI desteği olmadan derlendi. --cli veya --tui kullanın.");
+    ExitCode::FAILURE
 }
 
 fn strip_interval_args(args: &[String]) -> (Vec<String>, Duration) {
@@ -67,7 +100,8 @@ fn strip_interval_args(args: &[String]) -> (Vec<String>, Duration) {
     while i < args.len() {
         if args[i] == "--interval" {
             match args.get(i + 1) {
-                Some(value) if is_control_arg(value) => {
+                // Değer yerine başka bir seçenek geldiyse onu tüketme; ayrıca doğrulanır.
+                Some(value) if is_option_like(value) || is_control_arg(value) => {
                     eprintln!(
                         "Geçersiz --interval değeri; varsayılan {DEFAULT_INTERVAL_SECS:.1} sn kullanılacak"
                     );
@@ -93,6 +127,12 @@ fn strip_interval_args(args: &[String]) -> (Vec<String>, Duration) {
     }
 
     (filtered, Duration::from_secs_f64(interval_secs))
+}
+
+// `-x`, `--typo` gibi seçenekler aralık değeri olarak tüketilmez; `-1` gibi sayılar
+// tüketilir ve ≤0 olduğu için varsayılana düşer.
+fn is_option_like(value: &str) -> bool {
+    value.starts_with('-') && value.parse::<f64>().is_err()
 }
 
 fn is_control_arg(value: &str) -> bool {

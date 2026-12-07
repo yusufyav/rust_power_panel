@@ -17,17 +17,31 @@ use gtk4::{glib, Application, ApplicationWindow, Box as GtkBox, CssProvider, Ori
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 // Bir stil içeriği: kök widget + her-tick güncelleme closure'ı.
 type Content = (GtkBox, Box<dyn Fn(&SensorData)>);
 
-const GUI_FIRST_UPDATE_DELAY: Duration = Duration::from_millis(300);
+/// Süreç tablosunun (yaşa bağlı soluk/gizli) yeniden değerlendirilme aralığı.
+const PROC_AGE_REFRESH: Duration = Duration::from_secs(1);
 
 // ── Stil-geçişli pencere (ortak iskelet) ─────────────────────────────────────
 
-fn build_switchable_ui(app: &Application, initial: GuiStyle, interval: Duration) {
+fn build_switchable_ui(
+    app: &Application,
+    initial: GuiStyle,
+    mut data_rx: watch::Receiver<SensorData>,
+    stop: Arc<AtomicBool>,
+) {
+    // Uygulama ikinci kez başlatılınca (aynı APP_ID) yeni pencere/worker açma.
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
+
     let window = ApplicationWindow::builder()
         .application(app)
         .default_width(340)
@@ -51,9 +65,15 @@ fn build_switchable_ui(app: &Application, initial: GuiStyle, interval: Duration)
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
-    // Tek sensör thread'i + tek paylaşılan veri.
-    let data = Arc::new(Mutex::new(SensorData::default()));
-    spawn_sensor_thread(data.clone(), interval);
+    // Pencere kapanınca worker'ı ve UI zamanlayıcısını durdur.
+    {
+        let stop = stop.clone();
+        // close-request, pencereye güçlü referans tutan callback'ler olsa da kapanışta tetiklenir.
+        window.connect_close_request(move |_| {
+            stop.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
+        });
+    }
 
     // Kart: sabit üst kontrol (stil toggle) + stack içerik + paylaşılan process bölümü.
     let card = GtkBox::new(Orientation::Vertical, 8);
@@ -81,6 +101,7 @@ fn build_switchable_ui(app: &Application, initial: GuiStyle, interval: Duration)
 
     // Paylaşılan process bölümü (manuel açılır), stilden bağımsız.
     let (proc_section, proc_update) = build_proc_section();
+    let proc_update: Rc<dyn Fn(&SensorData)> = Rc::from(proc_update);
     card.append(&proc_section);
 
     // Stil toggle: görünen içeriği değiştir, etiketini güncelle.
@@ -119,47 +140,77 @@ fn build_switchable_ui(app: &Application, initial: GuiStyle, interval: Duration)
     });
     window.add_controller(scroll);
 
+    // Pencere kurulurken hazırlanan ilk ölçümü göstermeden önce etiketlere yaz.
+    {
+        let first = data_rx.borrow_and_update().clone();
+        if first.seq > 0 {
+            classic_update(&first);
+            bars_update(&first);
+            proc_update(&first);
+        }
+    }
     window.present();
 
-    // İlk güncelleme kısa prime sonrası, devamı ayarlı interval ile yapılır.
-    let mut update_state = Some((data, classic_update, bars_update, proc_update));
-    glib::timeout_add_local(GUI_FIRST_UPDATE_DELAY, move || {
-        let Some((data, classic_update, bars_update, proc_update)) = update_state.take() else {
-            return glib::ControlFlow::Break;
-        };
+    // Süreç ölçümlerinin yaşı gösterim anında hesaplanır: yeni veri gelmese de tablo
+    // saniyede bir yeniden değerlendirilir (bayatlayan değer zamanında solar, çok eskisi gizlenir).
+    {
+        let proc_update = proc_update.clone();
+        let data_rx = data_rx.clone();
+        let stop = stop.clone();
+        glib::timeout_add_local(PROC_AGE_REFRESH, move || {
+            if stop.load(Ordering::Relaxed) {
+                return glib::ControlFlow::Break;
+            }
+            let target = data_rx.borrow().clone();
+            if target.seq > 0 {
+                proc_update(&target);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
-        if let Ok(d) = data.lock() {
-            let target = d.clone();
+    // Worker yeni ölçüm yayımlar yayımlamaz arayüzü güncelle (bekleme/polling yok).
+    // Worker durunca gönderici düşer ve döngü biter.
+    glib::MainContext::default().spawn_local(async move {
+        while data_rx.changed().await.is_ok() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let target = data_rx.borrow_and_update().clone();
             classic_update(&target);
             bars_update(&target);
             proc_update(&target);
         }
-
-        glib::timeout_add_local(interval, move || {
-            let target = match data.lock() {
-                Ok(d) => d.clone(),
-                Err(_) => return glib::ControlFlow::Continue,
-            };
-            classic_update(&target);
-            bars_update(&target);
-            proc_update(&target);
-            glib::ControlFlow::Continue
-        });
-
-        glib::ControlFlow::Break
     });
 }
 
-pub(crate) fn run_gui(interval: Duration, args: &[String]) -> glib::ExitCode {
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(move |app| build_switchable_ui(app, GuiStyle::Bars, interval));
+fn run_app(initial: GuiStyle, interval: Duration, args: &[String]) -> glib::ExitCode {
     let argv0 = args.first().map(String::as_str).unwrap_or("power_panel");
+
+    // Sensör ölçümü her şeyden önce başlar: D-Bus kaydı ve GTK/pencere kurulumu
+    // sürerken ilk gerçek ölçüm hazırlanır.
+    let (data_tx, data_rx) = watch::channel(SensorData::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    spawn_sensor_thread(data_tx, interval, stop.clone());
+
+    let app = Application::builder().application_id(APP_ID).build();
+
+    // Panel zaten açıksa bu süreç yalnız mevcut pencereyi öne getirir: ölçümü durdur.
+    if app.register(gtk4::gio::Cancellable::NONE).is_ok() && app.is_remote() {
+        stop.store(true, Ordering::Relaxed);
+        return app.run_with_args(&[argv0]);
+    }
+
+    app.connect_activate(move |app| {
+        build_switchable_ui(app, initial, data_rx.clone(), stop.clone())
+    });
     app.run_with_args(&[argv0])
 }
 
+pub(crate) fn run_gui(interval: Duration, args: &[String]) -> glib::ExitCode {
+    run_app(GuiStyle::Bars, interval, args)
+}
+
 pub(crate) fn run_gui2(interval: Duration, args: &[String]) -> glib::ExitCode {
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(move |app| build_switchable_ui(app, GuiStyle::Bars, interval));
-    let argv0 = args.first().map(String::as_str).unwrap_or("power_panel");
-    app.run_with_args(&[argv0])
+    run_app(GuiStyle::Bars, interval, args)
 }

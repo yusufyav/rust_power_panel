@@ -1,4 +1,4 @@
-use super::GpuBackend;
+use super::{GpuBackend, IntelPower};
 use nvml_wrapper::Nvml;
 use std::fs;
 
@@ -36,22 +36,38 @@ fn get_vcn_instances(card_idx: u32) -> u32 {
     1
 }
 
-fn find_intel_gpu_hwmon() -> Option<String> {
-    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+// Seçilen kartın kendi hwmon'u (Arc/dGPU). Global /sys/class/hwmon taraması başka
+// bir Intel kartın sensörünü seçebileceği için kartın device dizinine bakılır.
+fn find_intel_gpu_hwmon(card_idx: u32) -> Option<String> {
+    let base = format!("/sys/class/drm/card{}/device/hwmon", card_idx);
+    let Ok(entries) = fs::read_dir(base) else {
         return None;
     };
 
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(name) = fs::read_to_string(path.join("name")) {
-            let name = name.trim();
-            // Intel GPU sensörleri i915 veya xe adıyla tanımlanır
-            if matches!(name, "i915" | "xe") {
+            if matches!(name.trim(), "i915" | "xe") {
                 return Some(path.to_string_lossy().into_owned());
             }
         }
     }
     None
+}
+
+fn read_pci_slot(card_idx: u32) -> String {
+    let uevent_path = format!("/sys/class/drm/card{}/device/uevent", card_idx);
+    fs::read_to_string(uevent_path)
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with("PCI_SLOT_NAME="))
+        .map(|l| l.trim_start_matches("PCI_SLOT_NAME=").to_lowercase())
+        .unwrap_or_default()
+}
+
+// Intel entegre GPU her zaman 00:02.0 PCI yuvasındadır; RAPL uncore yalnız ona aittir.
+fn is_intel_integrated(pdev: &str) -> bool {
+    pdev.ends_with("00:02.0")
 }
 
 fn find_intel_rapl_uncore() -> Option<String> {
@@ -100,13 +116,7 @@ pub(crate) fn detect_gpu() -> GpuBackend {
 
         // 2. AMD: vendor 0x1002
         if vendor == "0x1002" {
-            let pdev_path = format!("/sys/class/drm/card{}/device/uevent", card_idx);
-            let pdev = fs::read_to_string(&pdev_path)
-                .unwrap_or_default()
-                .lines()
-                .find(|l| l.starts_with("PCI_SLOT_NAME="))
-                .map(|l| l.trim_start_matches("PCI_SLOT_NAME=").to_lowercase())
-                .unwrap_or_default();
+            let pdev = read_pci_slot(card_idx);
 
             let vcn_instances = get_vcn_instances(card_idx);
             let hwmon_base = format!("/sys/class/drm/card{}/device/hwmon", card_idx);
@@ -140,12 +150,25 @@ pub(crate) fn detect_gpu() -> GpuBackend {
                 continue;
             }
 
-            let hwmon_path = find_intel_gpu_hwmon();
-            let rapl_uncore_path = find_intel_rapl_uncore();
+            let pdev = read_pci_slot(card_idx);
+            let hwmon_path = find_intel_gpu_hwmon(card_idx);
+            let hwmon_energy = hwmon_path
+                .as_ref()
+                .map(|p| format!("{}/energy1_input", p))
+                .filter(|p| fs::metadata(p).is_ok());
+            // Kartın kendi enerji sayacı önceliklidir; uncore yalnız entegre GPU için.
+            let power = match hwmon_energy {
+                Some(path) => Some(IntelPower::Hwmon(path)),
+                None if is_intel_integrated(&pdev) => {
+                    find_intel_rapl_uncore().map(IntelPower::RaplUncore)
+                }
+                None => None,
+            };
 
             return GpuBackend::Intel {
+                pdev,
                 hwmon_path,
-                rapl_uncore_path,
+                power,
             };
         }
     }

@@ -1,7 +1,7 @@
 use super::Content;
 use crate::types::{CombinedProc, GpuKind, SensorData};
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Grid, Label, Orientation};
+use gtk4::{glib, Box as GtkBox, Grid, Label, Orientation};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,21 +23,29 @@ fn make_process_grid() -> (Grid, Label, Label, Label, Label, Label) {
         .label("GFX")
         .css_classes(vec!["proc-hdr".to_string()])
         .xalign(1.0)
+        // Satır yokken de sütunlar bitişmesin.
+        .width_chars(4)
         .build();
     let lbl_dec_hdr = Label::builder()
         .label("DEC")
         .css_classes(vec!["proc-hdr".to_string()])
         .xalign(1.0)
+        // Satır yokken de sütunlar bitişmesin.
+        .width_chars(4)
         .build();
     let lbl_enc_hdr = Label::builder()
         .label("ENC")
         .css_classes(vec!["proc-hdr".to_string()])
         .xalign(1.0)
+        // Satır yokken de sütunlar bitişmesin.
+        .width_chars(4)
         .build();
     let lbl_sm_hdr = Label::builder()
         .label("SM%")
         .css_classes(vec!["proc-hdr".to_string()])
         .xalign(1.0)
+        // Satır yokken de sütunlar bitişmesin.
+        .width_chars(4)
         .build();
 
     let lbl_proc = Label::builder()
@@ -153,41 +161,26 @@ pub(super) fn build_proc_section() -> Content {
             }
         };
 
-        proc_lbl.set_text(
-            &combined
+        // Bayat ölçüm (NVML yeni örnek vermedi, değer son gerçek ölçüm) soluk gösterilir.
+        let lines = |cell: &dyn Fn(&CombinedProc) -> String| -> String {
+            combined
                 .iter()
-                .map(|proc| trunc(&proc.name))
+                .map(|proc| {
+                    let text = glib::markup_escape_text(&cell(proc));
+                    if proc.stale {
+                        format!("<span alpha=\"45%\">{text}</span>")
+                    } else {
+                        text.to_string()
+                    }
+                })
                 .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        gfx_lbl.set_text(
-            &combined
-                .iter()
-                .map(|proc| fmt_val(proc.gfx))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        dec_lbl.set_text(
-            &combined
-                .iter()
-                .map(|proc| fmt_val(proc.dec))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        enc_lbl.set_text(
-            &combined
-                .iter()
-                .map(|proc| fmt_val(proc.enc))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        sm_lbl.set_text(
-            &combined
-                .iter()
-                .map(|proc| fmt_val(proc.sm))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+                .join("\n")
+        };
+        proc_lbl.set_markup(&lines(&|p| trunc(&p.name)));
+        gfx_lbl.set_markup(&lines(&|p| fmt_val(p.gfx)));
+        dec_lbl.set_markup(&lines(&|p| fmt_val(p.dec)));
+        enc_lbl.set_markup(&lines(&|p| fmt_val(p.enc)));
+        sm_lbl.set_markup(&lines(&|p| fmt_val(p.sm)));
     });
 
     (footer, update)

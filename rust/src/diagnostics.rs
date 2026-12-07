@@ -1,8 +1,8 @@
-use crate::gpu::GpuBackend;
+use crate::gpu::{GpuBackend, IntelPower};
 use crate::sensors::{detect_cpu_temp_path, read_u64};
 use std::fs;
 
-pub(crate) fn run_diagnostics(rapl_path: &Option<&'static str>, gpu: &GpuBackend) {
+pub(crate) fn run_diagnostics(rapl_path: Option<&str>, gpu: &GpuBackend) {
     println!("\n=== 🔍 POWERPANEL DIAGNOSTICS V4 ===");
 
     if let Some(path) = rapl_path {
@@ -61,17 +61,21 @@ pub(crate) fn run_diagnostics(rapl_path: &Option<&'static str>, gpu: &GpuBackend
     println!("\n-- GPU Durumu --");
     match gpu {
         GpuBackend::Intel {
+            pdev,
             hwmon_path,
-            rapl_uncore_path,
+            power,
         } => {
-            println!("✅ GPU Type  : Intel (i915/xe)");
+            println!("✅ GPU Type  : Intel (i915/xe) — PCI {}", pdev);
             match hwmon_path {
                 Some(p) => println!("   hwmon     : {}", p),
                 None => println!("   hwmon     : Yok (entegre GPU)"),
             }
-            match rapl_uncore_path {
-                Some(p) => println!("   RAPL iGPU : {} (Entegre GPU güç)", p),
-                None => println!("   RAPL iGPU : Yok"),
+            match power {
+                Some(IntelPower::Hwmon(p)) => println!("   Güç       : {} (kart hwmon)", p),
+                Some(IntelPower::RaplUncore(p)) => {
+                    println!("   Güç       : {} (RAPL uncore, CPU paketine dahil)", p)
+                }
+                None => println!("   Güç       : Yok"),
             }
         }
         GpuBackend::Amd {

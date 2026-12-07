@@ -31,7 +31,7 @@ pub(super) fn build_classic_content() -> Content {
     panel.append(&vram_row);
 
     let update = Box::new(move |target: &SensorData| {
-        total_label.set_text(&format!("⚡ {:>6.1} W", target.cpu_watt + target.gpu_watt));
+        total_label.set_text(&format!("⚡ {:>6.1} W", target.total_watt()));
 
         cpu_watt_lbl.set_text(&format!("{:>6.1} W", target.cpu_watt));
         let cpu_cls = temp_css_class(target.cpu_temp);

@@ -92,8 +92,9 @@ server-arm64:
 
 # ── Sensör izinleri (udev — sudo gerektirmez) ─────────────────────────────────
 permissions:
-	@if [ -f "$(UDEV_RULES)" ]; then \
-		echo "=> Sensör izinleri zaten kurulu ($(UDEV_RULES)). Atlanıyor."; \
+	@set -e; \
+	if [ -f "$(UDEV_RULES)" ]; then \
+		echo "=> Sensör izin kuralı zaten var ($(UDEV_RULES)); yeniden yükleniyor..."; \
 	else \
 		echo "=> Sensör izinleri ayarlanıyor (udev kuralı)..."; \
 		printf '%s\n' \
@@ -103,11 +104,11 @@ permissions:
 			'SUBSYSTEM=="hwmon", ACTION=="add|change", RUN+="/bin/chmod -R o+r /sys/class/hwmon/"' \
 			| sudo tee $(UDEV_RULES) > /dev/null; \
 		sudo chmod 0644 $(UDEV_RULES); \
-		sudo udevadm control --reload-rules; \
-		sudo udevadm trigger --subsystem-match=powercap; \
-		sudo udevadm trigger --subsystem-match=hwmon; \
-		echo "=> ✅ Sensör izinleri aktif."; \
-	fi
+	fi; \
+	sudo udevadm control --reload-rules; \
+	sudo udevadm trigger --subsystem-match=powercap; \
+	sudo udevadm trigger --subsystem-match=hwmon; \
+	echo "=> ✅ Sensör izinleri aktif."
 
 # ── Geliştirme: direkt çalıştır ───────────────────────────────────────────────
 run: build

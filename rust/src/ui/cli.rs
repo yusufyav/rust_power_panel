@@ -1,10 +1,17 @@
-use crate::gpu::{detect_gpu, read_gpu_data, FdInfoTracker, GpuBackend, IntelFdInfoTracker};
-use crate::sensors::{detect_cpu_temp_path, find_rapl_path, read_u64};
-use crate::types::{usage_percent, CombinedProc, GpuData, GpuKind, GpuPowerTracker, PowerTracker};
-use std::time::{Duration, Instant};
-use sysinfo::System;
+use crate::sampler::{sleep_polling, Sampler};
+use crate::sensors::{detect_cpu_temp_path, read_u64};
+use crate::types::{total_watt, usage_percent, CombinedProc, GpuData, GpuKind};
+use std::process::ExitCode;
+use std::time::Duration;
 
-const SENSOR_PRIME_DELAY: Duration = Duration::from_millis(250);
+/// Kareyi String'e yazar (String'e yazım başarısız olamaz).
+macro_rules! outln {
+    ($out:expr, $($arg:tt)*) => {{
+        use std::fmt::Write as _;
+        let _ = writeln!($out, $($arg)*);
+    }};
+}
+pub(super) use outln;
 
 pub(super) fn cli_row(plain: &str, colored: &str, w: usize) -> String {
     let pad = w.saturating_sub(plain.chars().count());
@@ -34,14 +41,14 @@ pub(super) fn cli_titled_sep(title: &str, w: usize) -> String {
 }
 
 fn render_cli_frame(
-    cpu_watt: f32,
+    cpu_watt: Option<f32>,
     cpu_temp: f32,
     cpu_percent: u32,
     gpu: &GpuData,
     ram_used_mb: u32,
     ram_total_mb: u32,
-) {
-    use std::io::{self, Write};
+) -> String {
+    let mut out = String::new();
 
     const W: usize = 38; // inner content width (between flanking spaces inside │)
 
@@ -60,17 +67,18 @@ fn render_cli_frame(
     let mid = format!("{DM}├{}┤{R}", "─".repeat(W + 2));
     let bot = format!("{DM}└{}┘{R}", "─".repeat(W + 2));
 
-    let total = cpu_watt + gpu.watt;
+    let total = total_watt(cpu_watt, gpu.watt, gpu.watt_in_cpu_package);
+    let cpu_watt = cpu_watt.unwrap_or(0.0);
 
-    print!("\x1B[2J\x1B[H");
+    out.push_str("\x1B[2J\x1B[H");
 
     // ── Title ─────────────────────────────────────────────────────────────────
     // "PowerPanel" 10 + 21 spaces + "{:6.1}W" 7 = 38
     let title_p = format!("PowerPanel{:<21}{:6.1}W", "", total);
     let title_r = format!("{BD}{CY}PowerPanel{R}{:<21}{BD}{WH}{:6.1}W{R}", "", total);
-    println!("{top}");
-    println!("{}", cli_row(&title_p, &title_r, W));
-    println!("{mid}");
+    outln!(out, "{top}");
+    outln!(out, "{}", cli_row(&title_p, &title_r, W));
+    outln!(out, "{mid}");
 
     // ── CPU ───────────────────────────────────────────────────────────────────
     let cpu_tc = cli_temp_color(cpu_temp);
@@ -93,7 +101,7 @@ fn render_cli_frame(
         cpu_temp.floor(),
         cpu_percent
     );
-    println!("{}", cli_row(&cpu_p, &cpu_r, W));
+    outln!(out, "{}", cli_row(&cpu_p, &cpu_r, W));
 
     // ── GPU ───────────────────────────────────────────────────────────────────
     let gpu_tc = cli_temp_color(gpu.temp);
@@ -129,7 +137,7 @@ fn render_cli_frame(
             gpu.temp.floor()
         )
     };
-    println!("{}", cli_row(&gpu_p, &gpu_r, W));
+    outln!(out, "{}", cli_row(&gpu_p, &gpu_r, W));
 
     // ── RAM ───────────────────────────────────────────────────────────────────
     if ram_total_mb > 0 {
@@ -149,7 +157,7 @@ fn render_cli_frame(
             "{YL}RAM{R}   {BL}{:>5}/{:>5} MB{R}   {ram_uc}●{:>3}%{R}",
             ram_used_mb, ram_total_mb, ram_pct
         );
-        println!("{}", cli_row(&ram_p, &ram_r, W));
+        outln!(out, "{}", cli_row(&ram_p, &ram_r, W));
     }
 
     // ── VRAM ──────────────────────────────────────────────────────────────────
@@ -170,13 +178,13 @@ fn render_cli_frame(
             "{GN}VRAM{R}  {BL}{:>5}/{:>5} MB{R}   {vram_uc}●{:>3}%{R}",
             gpu.vram_used_mb, gpu.vram_total_mb, vram_pct
         );
-        println!("{}", cli_row(&vram_p, &vram_r, W));
+        outln!(out, "{}", cli_row(&vram_p, &vram_r, W));
     }
 
     // ── Process section (GFX / DEC / ENC / SM% combined) ─────────────────────
     let has_compute = !gpu.compute_procs.is_empty();
     if !gpu.media_procs.is_empty() || has_compute {
-        println!("{}", cli_titled_sep("Procs", W));
+        outln!(out, "{}", cli_titled_sep("Procs", W));
 
         let combined = CombinedProc::from_gpu(gpu);
 
@@ -196,14 +204,14 @@ fn render_cli_frame(
                 "{DM}{:<12} {:>5} {:>5} {:>5} {:>5}{R}",
                 "Process", "GFX", "DEC", "ENC", "SM%"
             );
-            println!("{}", cli_row(&hdr_p, &hdr_r, W));
+            outln!(out, "{}", cli_row(&hdr_p, &hdr_r, W));
         } else {
             let hdr_p = format!("{:<12} {:>5} {:>5} {:>5}", "Process", "GFX", "DEC", "ENC");
             let hdr_r = format!(
                 "{DM}{:<12} {:>5} {:>5} {:>5}{R}",
                 "Process", "GFX", "DEC", "ENC"
             );
-            println!("{}", cli_row(&hdr_p, &hdr_r, W));
+            outln!(out, "{}", cli_row(&hdr_p, &hdr_r, W));
         }
 
         for proc in combined.iter().take(4) {
@@ -229,7 +237,13 @@ fn render_cli_frame(
                     fmt_v(proc.enc),
                     fmt_v(proc.sm)
                 );
-                println!("{}", cli_row(&row_p, &row_r, W));
+                // Bayat ölçüm: satır soluk (ANSI dim) gösterilir.
+                let row_r = if proc.stale {
+                    format!("{DM}{row_p}{R}")
+                } else {
+                    row_r
+                };
+                outln!(out, "{}", cli_row(&row_p, &row_r, W));
             } else {
                 let row_p = format!(
                     "  {:<10} {:>5} {:>5} {:>5}",
@@ -245,52 +259,50 @@ fn render_cli_frame(
                     fmt_v(proc.dec),
                     fmt_v(proc.enc)
                 );
-                println!("{}", cli_row(&row_p, &row_r, W));
+                // Bayat ölçüm: satır soluk (ANSI dim) gösterilir.
+                let row_r = if proc.stale {
+                    format!("{DM}{row_p}{R}")
+                } else {
+                    row_r
+                };
+                outln!(out, "{}", cli_row(&row_p, &row_r, W));
             }
         }
     }
 
-    println!("{bot}");
-    let _ = io::stdout().flush();
+    outln!(out, "{bot}");
+    out
 }
 
-pub(crate) fn run_cli_mode(interval: Duration) {
+/// Kareyi stdout'a yazar. `None`: devam et. `Some(kod)`: döngüyü bu çıkış koduyla bitir
+/// (okuyucu pipe'ı kapattıysa — `| head` — başarı, diğer yazma hatalarında hata).
+pub(super) fn write_frame(frame: &str) -> Option<ExitCode> {
+    use std::io::{ErrorKind, Write};
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(frame.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        Ok(()) => None,
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Some(ExitCode::SUCCESS),
+        Err(e) => {
+            eprintln!("stdout yazılamadı: {e}");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+pub(crate) fn run_cli_mode(interval: Duration) -> ExitCode {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("Tokio runtime başlatılamadı: {e}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
     rt.block_on(async {
-        let gpu_backend = detect_gpu();
-        let mut sys = System::new();
-
-        let mut intel_gpu_tracker: Option<GpuPowerTracker> = None;
-        let mut amd_fdinfo_tracker = match &gpu_backend {
-            GpuBackend::Amd {
-                pdev,
-                vcn_instances,
-                ..
-            } => Some(FdInfoTracker::new(pdev.clone(), *vcn_instances)),
-            _ => None,
-        };
-        let mut intel_fdinfo_tracker = match &gpu_backend {
-            GpuBackend::Intel { .. } => Some(IntelFdInfoTracker::new()),
-            _ => None,
-        };
-
-        let mut cpu_tracker = PowerTracker {
-            path: find_rapl_path(),
-            last_energy: 0,
-            last_time: Instant::now(),
-        };
-        if let Some(p) = cpu_tracker.path {
-            cpu_tracker.last_energy = read_u64(p).unwrap_or(0);
-        }
-        sys.refresh_cpu_usage();
-        cpu_tracker.last_time = Instant::now();
-        tokio::time::sleep(SENSOR_PRIME_DELAY).await;
+        let mut sampler = Sampler::new();
+        tokio::time::sleep(sampler.prime_remaining()).await;
 
         let cpu_temp_path = detect_cpu_temp_path();
 
@@ -301,55 +313,21 @@ pub(crate) fn run_cli_mode(interval: Duration) {
                 0.0
             };
 
-            let cpu_watt = if let Some(path) = cpu_tracker.path {
-                match read_u64(path) {
-                    Ok(current) => {
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(cpu_tracker.last_time).as_secs_f32();
-                        let watts = if elapsed > 0.1 {
-                            let diff = current.saturating_sub(cpu_tracker.last_energy);
-                            (diff as f32 / elapsed) / 1_000_000.0
-                        } else {
-                            0.0
-                        };
-                        cpu_tracker.last_energy = current;
-                        cpu_tracker.last_time = now;
-                        if watts > 1.0 && watts < 400.0 {
-                            watts
-                        } else {
-                            0.0
-                        }
-                    }
-                    Err(_) => 0.0,
-                }
-            } else {
-                0.0
-            };
+            let sample = sampler.read();
 
-            let gpu = read_gpu_data(
-                &gpu_backend,
-                &mut sys,
-                &mut intel_gpu_tracker,
-                &mut amd_fdinfo_tracker,
-                &mut intel_fdinfo_tracker,
-            );
-
-            sys.refresh_memory();
-            sys.refresh_cpu_usage();
-            let ram_used_mb = (sys.used_memory() / 1_048_576) as u32;
-            let ram_total_mb = (sys.total_memory() / 1_048_576) as u32;
-            let cpu_percent = sys.global_cpu_usage() as u32;
-
-            render_cli_frame(
-                cpu_watt,
+            let frame = render_cli_frame(
+                sample.cpu_watt,
                 cpu_temp,
-                cpu_percent,
-                &gpu,
-                ram_used_mb,
-                ram_total_mb,
+                sample.cpu_percent,
+                &sample.gpu,
+                sample.ram_used_mb,
+                sample.ram_total_mb,
             );
+            if let Some(code) = write_frame(&frame) {
+                return code;
+            }
 
-            tokio::time::sleep(interval).await;
+            sleep_polling(&mut sampler, interval).await;
         }
-    });
+    })
 }

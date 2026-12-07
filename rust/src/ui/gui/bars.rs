@@ -151,7 +151,7 @@ pub(super) fn build_bars_content() -> Content {
     panel.append(&stats_row);
 
     let update = Box::new(move |target: &SensorData| {
-        total_label.set_text(&format!("⚡ {:>6.1} W", target.cpu_watt + target.gpu_watt));
+        total_label.set_text(&format!("⚡ {:>6.1} W", target.total_watt()));
 
         // CPU bar
         cpu_pct_cell.set(target.cpu_percent.min(100));

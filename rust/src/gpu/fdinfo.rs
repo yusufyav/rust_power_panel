@@ -158,20 +158,66 @@ impl FdInfoTracker {
     }
 }
 
+/// Bir DRM istemcisinin Intel motor sayaçları.
+/// i915: `drm-engine-<sınıf>` (ns, payda = geçen süre).
+/// xe:   `drm-cycles-<sınıf>` / `drm-total-cycles-<sınıf>` (payda = toplam çevrim),
+///       `drm-engine-capacity-<sınıf>` ile normalize edilir.
+#[derive(Clone, Copy, Default)]
+struct IntelEngineCounters {
+    video: u64,
+    video_total: Option<u64>,
+    video_cap: u64,
+    render: u64,
+    render_total: Option<u64>,
+    render_cap: u64,
+}
+
+impl IntelEngineCounters {
+    fn merge_max(&mut self, other: &Self) {
+        self.video = self.video.max(other.video);
+        self.render = self.render.max(other.render);
+        self.video_total = self.video_total.max(other.video_total);
+        self.render_total = self.render_total.max(other.render_total);
+        self.video_cap = self.video_cap.max(other.video_cap);
+        self.render_cap = self.render_cap.max(other.render_cap);
+    }
+}
+
+fn intel_engine_percent(
+    busy: u64,
+    prev_busy: u64,
+    total: Option<u64>,
+    prev_total: Option<u64>,
+    cap: u64,
+    elapsed_ns: u64,
+) -> u32 {
+    let busy_d = busy.saturating_sub(prev_busy);
+    let denom = match (total, prev_total) {
+        (Some(t), Some(pt)) => t.saturating_sub(pt),
+        _ => elapsed_ns,
+    };
+    if denom == 0 {
+        return 0;
+    }
+    ((busy_d as f64 / denom as f64) * 100.0 / cap.max(1) as f64) as u32
+}
+
 pub(crate) struct IntelFdInfoTracker {
-    pub(crate) prev: HashMap<u64, (u64, u64, Instant)>, // (video_ns, render_ns, time)
+    prev: HashMap<u64, (IntelEngineCounters, Instant)>,
+    pdev: String,
 }
 
 impl IntelFdInfoTracker {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(pdev: String) -> Self {
         Self {
             prev: HashMap::new(),
+            pdev,
         }
     }
 
     pub(crate) fn sample(&mut self) -> MediaInfo {
         let now = Instant::now();
-        let mut current: HashMap<u64, (String, u64, u64)> = HashMap::new();
+        let mut current: HashMap<u64, (String, IntelEngineCounters)> = HashMap::new();
 
         let Ok(proc_dir) = fs::read_dir("/proc") else {
             return MediaInfo::default();
@@ -198,26 +244,43 @@ impl IntelFdInfoTracker {
                     continue;
                 };
 
-                // Intel GPU: i915 veya xe sürücüsü
-                if !content.contains("i915") && !content.contains("xe") {
-                    continue;
-                }
-
+                let mut driver = "";
+                let mut fd_pdev = "";
                 let mut client_id = None;
-                let mut video_ns: u64 = 0;
-                let mut render_ns: u64 = 0;
+                let mut c = IntelEngineCounters::default();
 
                 for line in content.lines() {
-                    if line.starts_with("drm-client-id:") {
-                        client_id = Some(parse_fdinfo_ns(line));
-                    } else if line.starts_with("drm-engine-video:") {
-                        video_ns = video_ns.max(parse_fdinfo_ns(line));
-                    } else if line.starts_with("drm-engine-render:") {
-                        render_ns = render_ns.max(parse_fdinfo_ns(line));
+                    let Some((key, value)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let value = value.trim();
+                    let num = || parse_fdinfo_ns(line);
+                    match key {
+                        "drm-driver" => driver = value,
+                        "drm-pdev" => fd_pdev = value,
+                        "drm-client-id" => client_id = Some(num()),
+                        // i915
+                        "drm-engine-video" => c.video = c.video.max(num()),
+                        "drm-engine-render" => c.render = c.render.max(num()),
+                        // xe
+                        "drm-cycles-vcs" => c.video = c.video.max(num()),
+                        "drm-total-cycles-vcs" => c.video_total = Some(num()),
+                        "drm-engine-capacity-vcs" => c.video_cap = num(),
+                        "drm-cycles-rcs" => c.render = c.render.max(num()),
+                        "drm-total-cycles-rcs" => c.render_total = Some(num()),
+                        "drm-engine-capacity-rcs" => c.render_cap = num(),
+                        _ => {}
                     }
                 }
 
-                if video_ns == 0 && render_ns == 0 {
+                if !matches!(driver, "i915" | "xe") {
+                    continue;
+                }
+                // Birden fazla Intel GPU varsa yalnız seçilen kartın istemcileri.
+                if !self.pdev.is_empty() && !fd_pdev.eq_ignore_ascii_case(&self.pdev) {
+                    continue;
+                }
+                if c.video == 0 && c.render == 0 {
                     continue;
                 }
 
@@ -225,10 +288,7 @@ impl IntelFdInfoTracker {
 
                 current
                     .entry(cid)
-                    .and_modify(|e| {
-                        e.1 = e.1.max(video_ns);
-                        e.2 = e.2.max(render_ns);
-                    })
+                    .and_modify(|e| e.1.merge_max(&c))
                     .or_insert_with(|| {
                         if proc_name.is_empty() {
                             proc_name = fs::read_to_string(format!("/proc/{}/comm", pid))
@@ -236,24 +296,36 @@ impl IntelFdInfoTracker {
                                 .trim()
                                 .to_string();
                         }
-                        (proc_name.clone(), video_ns, render_ns)
+                        (proc_name.clone(), c)
                     });
             }
         }
 
         let mut media_list: Vec<(String, u32, u32, u32)> = Vec::new();
 
-        for (cid, (name, video_ns, render_ns)) in &current {
-            if let Some(&(prev_video, prev_render, prev_t)) = self.prev.get(cid) {
-                let elapsed = now.duration_since(prev_t).as_nanos() as u64;
+        for (cid, (name, c)) in &current {
+            if let Some((p, prev_t)) = self.prev.get(cid) {
+                let elapsed = now.duration_since(*prev_t).as_nanos() as u64;
                 if elapsed == 0 {
                     continue;
                 }
 
-                let video_d = video_ns.saturating_sub(prev_video);
-                let render_d = render_ns.saturating_sub(prev_render);
-                let video_p = ((video_d as f64 / elapsed as f64) * 100.0) as u32;
-                let render_p = ((render_d as f64 / elapsed as f64) * 100.0) as u32;
+                let video_p = intel_engine_percent(
+                    c.video,
+                    p.video,
+                    c.video_total,
+                    p.video_total,
+                    c.video_cap,
+                    elapsed,
+                );
+                let render_p = intel_engine_percent(
+                    c.render,
+                    p.render,
+                    c.render_total,
+                    p.render_total,
+                    c.render_cap,
+                    elapsed,
+                );
 
                 if video_p > 0 || render_p > 0 {
                     media_list.push((name.clone(), video_p, 0, render_p));
@@ -262,8 +334,8 @@ impl IntelFdInfoTracker {
         }
 
         self.prev.clear();
-        for (cid, (_, video_ns, render_ns)) in &current {
-            self.prev.insert(*cid, (*video_ns, *render_ns, now));
+        for (cid, (_, c)) in &current {
+            self.prev.insert(*cid, (*c, now));
         }
 
         media_list.sort_by_key(|b| std::cmp::Reverse(b.1));
@@ -271,5 +343,28 @@ impl IntelFdInfoTracker {
         MediaInfo {
             media_procs: media_list,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::intel_engine_percent;
+
+    #[test]
+    fn i915_uses_elapsed_ns() {
+        // 50 ms meşgul / 100 ms geçen
+        assert_eq!(
+            intel_engine_percent(150_000_000, 100_000_000, None, None, 0, 100_000_000),
+            50
+        );
+    }
+
+    #[test]
+    fn xe_uses_total_cycles_and_capacity() {
+        // Δcycles 1000 / Δtotal 1000 → %100, 2 motor kapasitesi → %50
+        assert_eq!(
+            intel_engine_percent(2000, 1000, Some(6000), Some(5000), 2, 1),
+            50
+        );
     }
 }

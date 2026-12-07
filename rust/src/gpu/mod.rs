@@ -1,15 +1,18 @@
 mod detect;
 pub(crate) mod fdinfo;
+mod nvml_procs;
 
 pub(crate) use detect::detect_gpu;
 pub(crate) use fdinfo::{FdInfoTracker, IntelFdInfoTracker};
+use nvml_procs::{NvmlProcTracker, ProcSample};
+pub(crate) use nvml_procs::{DROP_AFTER as PROC_DROP_AFTER, STALE_AFTER as PROC_STALE_AFTER};
 
-use crate::sensors::read_u64;
-use crate::types::{GpuData, GpuKind, GpuPowerTracker};
+use crate::sensors::{read_u64, EnergyMeter};
+use crate::types::{ComputeProc, GpuData, GpuKind, MediaProc};
 use nvml_wrapper::Nvml;
-use std::collections::HashMap;
-use std::time::Instant;
-use sysinfo::{ProcessesToUpdate, System};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::time::{Duration, Instant};
 
 pub(crate) enum GpuBackend {
     Nvidia(Box<Nvml>),
@@ -20,22 +23,235 @@ pub(crate) enum GpuBackend {
         device_path: String,
     },
     // Intel GPU (i915/xe sürücüsü)
-    // Güç: RAPL uncore domain (entegre iGPU) veya hwmon energy1_input (ayrık Arc)
-    // Sıcaklık: hwmon temp1_input (kernel 6.10+ ile bazı kartlarda)
+    // Güç: kartın hwmon energy1_input'u (ayrık Arc) veya RAPL uncore (yalnız entegre iGPU)
+    // Sıcaklık: kartın hwmon temp1_input'u (kernel 6.10+ ile bazı kartlarda)
     Intel {
-        hwmon_path: Option<String>,       // Arc GPU için hwmon
-        rapl_uncore_path: Option<String>, // Entegre iGPU için RAPL uncore
+        pdev: String,
+        hwmon_path: Option<String>,
+        power: Option<IntelPower>,
     },
     None,
 }
 
-pub(crate) fn read_gpu_data(
-    gpu_backend: &GpuBackend,
-    sys: &mut System,
-    intel_gpu_tracker: &mut Option<GpuPowerTracker>,
-    amd_fdinfo_tracker: &mut Option<FdInfoTracker>,
-    intel_fdinfo_tracker: &mut Option<IntelFdInfoTracker>,
-) -> GpuData {
+pub(crate) enum IntelPower {
+    /// Kartın kendi hwmon enerji sayacı (µJ).
+    Hwmon(String),
+    /// RAPL uncore alanı (µJ) — CPU paketinin alt alanı.
+    RaplUncore(String),
+}
+
+/// NVML süreç sorgusunun ekran aralığından bağımsız asgari sıklığı.
+const NVML_PROC_POLL: Duration = Duration::from_secs(1);
+
+fn wall_now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// `/proc/<pid>/stat` başlangıç zamanı (alan 22, boot'tan beri tik): PID yeniden kullanımını ayırır.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // comm parantez içinde boşluk içerebilir; alanlar son ')' sonrasından sayılır (alan 3 = 0. indeks).
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// NVML süreç kullanımını okuyup donanımdan bağımsız tracker'a verir.
+struct NvmlProcPoller {
+    tracker: NvmlProcTracker,
+    last_poll: Option<Instant>,
+    /// Önceki sorgudan dönen en büyük zaman damgası (lastSeenTimeStamp).
+    cursor: u64,
+    /// Monoton saatin başlangıcı (tracker'a µs olarak verilir).
+    base: Instant,
+    /// İzlenen PID'lerin başlangıç zamanı.
+    starts: HashMap<u32, u64>,
+    /// İmleç gerçek bir NVML örneğine kuruldu mu (kurulmadan sorgu tampon ortalaması verir).
+    primed: bool,
+}
+
+/// Açılışta tampondaki en yeni örneğin bu kadar gerisinden sorgulanır: NVML süreç başına
+/// ~1 sn'de bir örnek verdiğinden, başka bir sürecin örneği önde olsa da decoder'ın son
+/// örneği pencereye girer. Değer bu pencerenin gerçek ortalamasıdır.
+const NVML_STARTUP_WINDOW: Duration = Duration::from_secs(2);
+
+impl NvmlProcPoller {
+    fn new(dev: &nvml_wrapper::Device) -> Self {
+        let now = Instant::now();
+        let mut p = Self {
+            tracker: NvmlProcTracker::default(),
+            last_poll: None,
+            cursor: 0,
+            // Monoton saat başlangıcı geçmişe alınır: açılışta gecikmesi bu süreden uzun
+            // örneklerin yaşı 0'a kırpılmaz (gecikme doğru hesaplanır).
+            base: now.checked_sub(Duration::from_secs(3600)).unwrap_or(now),
+            starts: HashMap::new(),
+            primed: false,
+        };
+        p.prime(dev);
+        p.last_poll = Some(Instant::now());
+        p
+    }
+
+    /// lastSeenTimeStamp=0 tüm tamponun ortalamasını verir ("şimdiki" ölçüm değil); yalnız
+    /// en yeni örneğin zamanını (T) öğrenmek için kullanılır. Ardından T − NVML_STARTUP_WINDOW
+    /// penceresi sorgulanır; değer o pencerenin gerçek ölçümüdür ve ilk karede gösterilir.
+    /// Başarısız olursa sonraki turda yeniden denenir; o zamana kadar değer gösterilmez.
+    fn prime(&mut self, dev: &nvml_wrapper::Device) {
+        if let Ok(v) = dev.process_utilization_stats(Some(0)) {
+            if let Some(newest) = v.iter().map(|x| x.timestamp).max() {
+                self.cursor = newest.saturating_sub(NVML_STARTUP_WINDOW.as_micros() as u64);
+                self.primed = true;
+                self.poll(dev);
+            }
+        }
+    }
+
+    fn mono_us(&self) -> u64 {
+        self.base.elapsed().as_micros() as u64
+    }
+
+    fn poll(&mut self, dev: &nvml_wrapper::Device) {
+        if !self.primed {
+            self.prime(dev);
+            self.last_poll = Some(Instant::now());
+            return;
+        }
+        let wall = wall_now_us();
+        // Sistem saati geri alındıysa NVML damgaları imlecin altında kalır; imleç yeniden kurulur.
+        if self.cursor > wall + 1_000_000 {
+            self.cursor = wall.saturating_sub(1_000_000);
+        }
+        // nvml.h: lastSeenTimeStamp önceki sorgunun zaman damgası olursa değerler "önceki
+        // sorgudan beri"ki kullanımdır (pmon ile aynı); 0 tüm tamponun ortalamasıdır.
+        // İmlecin 1 µs gerisinden sorgulanır: imleçle aynı damgalı geç örnek de alınır.
+        // NOT_FOUND: o pencerede kullanımı olan süreç yok.
+        let buffer: Vec<ProcSample> =
+            match dev.process_utilization_stats(Some(self.cursor.saturating_sub(1))) {
+                Ok(v) => v
+                    .iter()
+                    .map(|x| ProcSample {
+                        pid: x.pid,
+                        ts: x.timestamp,
+                        dec: x.dec_util,
+                        enc: x.enc_util,
+                        sm: x.sm_util,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        if let Some(max_ts) = buffer.iter().map(|s| s.ts).max() {
+            self.cursor = self.cursor.max(max_ts);
+        }
+
+        // PID yeniden kullanımı: başlangıç zamanı değiştiyse eski ölçüm başka sürece aittir.
+        let mut pids = self.tracker.pids();
+        pids.extend(buffer.iter().map(|s| s.pid));
+        let mut current: HashMap<u32, u64> = HashMap::new();
+        for pid in pids {
+            if let Some(st) = process_start_time(pid) {
+                if self.starts.get(&pid).is_some_and(|old| *old != st) {
+                    self.tracker.forget(pid);
+                }
+                current.insert(pid, st);
+            }
+        }
+        self.starts = current;
+
+        let mono = self.mono_us();
+        let starts = &self.starts;
+        self.tracker
+            .ingest(&buffer, wall, mono, |pid| starts.contains_key(&pid));
+        self.last_poll = Some(Instant::now());
+    }
+
+    fn poll_if_due(&mut self, dev: &nvml_wrapper::Device) {
+        if self.last_poll.is_none_or(|t| t.elapsed() >= NVML_PROC_POLL) {
+            self.poll(dev);
+        }
+    }
+
+    /// Ölçüm anını (monoton µs) `Instant`'a çevirir; gösterimde yaş buradan hesaplanır.
+    fn measured_at(&self, mono_us: u64) -> Instant {
+        self.base + Duration::from_micros(mono_us)
+    }
+}
+
+const INTEL_UNCORE_MAX_WATTS: f32 = 100.0;
+const INTEL_DGPU_MAX_WATTS: f32 = 500.0;
+
+/// GPU okumaları arasında taşınan durum (enerji sayacı, fdinfo önceki örnekleri,
+/// NVML son görülen örnek zamanı).
+pub(crate) struct GpuState {
+    intel_energy: Option<EnergyMeter>,
+    amd_fdinfo: Option<FdInfoTracker>,
+    intel_fdinfo: Option<IntelFdInfoTracker>,
+    nvml_procs: Option<NvmlProcPoller>,
+}
+
+impl GpuState {
+    pub(crate) fn new(backend: &GpuBackend) -> Self {
+        let mut state = Self {
+            intel_energy: None,
+            amd_fdinfo: None,
+            intel_fdinfo: None,
+            nvml_procs: None,
+        };
+        match backend {
+            GpuBackend::Nvidia(nvml) => {
+                if let Ok(dev) = nvml.device_by_index(0) {
+                    state.nvml_procs = Some(NvmlProcPoller::new(&dev));
+                }
+            }
+            GpuBackend::Amd {
+                pdev,
+                vcn_instances,
+                ..
+            } => state.amd_fdinfo = Some(FdInfoTracker::new(pdev.clone(), *vcn_instances)),
+            GpuBackend::Intel { pdev, power, .. } => {
+                state.intel_energy = match power {
+                    Some(IntelPower::Hwmon(p)) => Some(EnergyMeter::new(p, INTEL_DGPU_MAX_WATTS)),
+                    Some(IntelPower::RaplUncore(p)) => {
+                        Some(EnergyMeter::new(p, INTEL_UNCORE_MAX_WATTS))
+                    }
+                    None => None,
+                };
+                state.intel_fdinfo = Some(IntelFdInfoTracker::new(pdev.clone()));
+            }
+            GpuBackend::None => {}
+        }
+        state
+    }
+
+    /// Ara okumalar: enerji sayacını biriktirir (taşmaya karşı), NVML süreç
+    /// örneklerini ekran aralığından bağımsız ~1 sn'de bir toplar.
+    pub(crate) fn poll_counters(&mut self, backend: &GpuBackend) {
+        if let Some(meter) = &mut self.intel_energy {
+            meter.poll();
+        }
+        if let (GpuBackend::Nvidia(nvml), Some(tracker)) = (backend, &mut self.nvml_procs) {
+            if let Ok(dev) = nvml.device_by_index(0) {
+                tracker.poll_if_due(&dev);
+            }
+        }
+    }
+}
+
+fn process_name(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{}/comm", pid))
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("pid:{}", pid))
+}
+
+pub(crate) fn read_gpu_data(gpu_backend: &GpuBackend, state: &mut GpuState) -> GpuData {
     let mut data = GpuData::default();
 
     match gpu_backend {
@@ -53,69 +269,60 @@ pub(crate) fn read_gpu_data(
                 }
 
                 // CUDA processes: running_compute_processes is CUDA-specific (not graphics/WebGPU)
-                let cuda_pids: std::collections::HashSet<u32> = dev
+                let cuda_pids: HashSet<u32> = dev
                     .running_compute_processes()
                     .map(|v| v.into_iter().map(|p| p.pid).collect())
                     .unwrap_or_default();
-
-                let mut codec_map: HashMap<u32, (u32, u32)> = HashMap::new();
-                let mut sm_by_pid: HashMap<u32, u32> = HashMap::new();
 
                 // Primary GPU utilization: nvmlDeviceGetUtilizationRates — same API as nvidia-smi/nvidia-settings
                 if let Ok(util) = dev.utilization_rates() {
                     data.gfx_percent = util.gpu;
                 }
 
-                // Per-process stats: codec DEC/ENC and SM% per PID (separate from total utilization)
-                if let Ok(samples) = dev.process_utilization_stats(Some(0)) {
-                    for s in &samples {
-                        if s.dec_util > 0 || s.enc_util > 0 {
-                            codec_map
-                                .entry(s.pid)
-                                .and_modify(|e| {
-                                    e.0 = e.0.max(s.dec_util);
-                                    e.1 = e.1.max(s.enc_util);
-                                })
-                                .or_insert((s.dec_util, s.enc_util));
+                // Süreç örnekleri: her tam okumada da güncelle, tutulan önbellekten oku.
+                // Süreç ölçümleri tek takvimle (~1 sn pencere) toplanır; tam okuma yalnız
+                // zamanı geldiyse sorgular, böylece pencere bölünmez.
+                let mut codec_map: HashMap<u32, (u32, u32, Instant)> = HashMap::new();
+                let mut sm_by_pid: HashMap<u32, (u32, Instant)> = HashMap::new();
+                if let Some(poller) = &mut state.nvml_procs {
+                    poller.poll_if_due(&dev);
+                    for r in poller.tracker.rows() {
+                        let at = poller.measured_at(r.measured_mono_us);
+                        if r.dec > 0 || r.enc > 0 {
+                            codec_map.insert(r.pid, (r.dec, r.enc, at));
                         }
-                        if s.sm_util > 0 {
-                            sm_by_pid
-                                .entry(s.pid)
-                                .and_modify(|e| *e = (*e).max(s.sm_util))
-                                .or_insert(s.sm_util);
+                        if r.sm > 0 {
+                            sm_by_pid.insert(r.pid, (r.sm, at));
                         }
                     }
-                }
-
-                let needs_names = !codec_map.is_empty() || !cuda_pids.is_empty();
-                if needs_names {
-                    sys.refresh_processes(ProcessesToUpdate::All, false);
                 }
 
                 // Codec → media_procs (DEC/ENC), independent of CUDA
-                for (pid, (dec, enc)) in codec_map {
-                    let name = sys
-                        .process(sysinfo::Pid::from(pid as usize))
-                        .map(|p| p.name().to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("pid:{}", pid));
-                    data.media_procs.push((name, dec, enc, 0));
+                for (pid, (dec, enc, at)) in codec_map {
+                    data.media_procs.push(MediaProc {
+                        pid: Some(pid),
+                        name: process_name(pid),
+                        dec,
+                        enc,
+                        gfx: 0,
+                        measured_at: Some(at),
+                    });
                 }
                 data.media_procs
-                    .sort_by_key(|b| std::cmp::Reverse(b.1 + b.2));
-
+                    .sort_by_key(|p| std::cmp::Reverse(p.dec + p.enc));
                 // CUDA → compute_procs: only show processes with active SM%
                 for pid in &cuda_pids {
-                    let sm = sm_by_pid.get(pid).copied().unwrap_or(0);
-                    if sm == 0 {
+                    let Some(&(sm, at)) = sm_by_pid.get(pid) else {
                         continue;
-                    }
-                    let name = sys
-                        .process(sysinfo::Pid::from(*pid as usize))
-                        .map(|p| p.name().to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("pid:{}", pid));
-                    data.compute_procs.push((name, sm));
+                    };
+                    data.compute_procs.push(ComputeProc {
+                        pid: *pid,
+                        name: process_name(*pid),
+                        sm,
+                        measured_at: Some(at),
+                    });
                 }
-                data.compute_procs.sort_by_key(|b| std::cmp::Reverse(b.1));
+                data.compute_procs.sort_by_key(|p| std::cmp::Reverse(p.sm));
             }
         }
         GpuBackend::Amd {
@@ -139,14 +346,12 @@ pub(crate) fn read_gpu_data(
             if let Ok(gfx) = read_u64(&format!("{}/gpu_busy_percent", device_path)) {
                 data.gfx_percent = gfx as u32;
             }
-            if let Some(tracker) = amd_fdinfo_tracker {
-                let info = tracker.sample();
-                data.media_procs = info.media_procs;
+            if let Some(tracker) = &mut state.amd_fdinfo {
+                data.media_procs = tracker.sample().into_media_procs();
             }
         }
         GpuBackend::Intel {
-            hwmon_path,
-            rapl_uncore_path,
+            hwmon_path, power, ..
         } => {
             data.kind = GpuKind::Intel;
             if let Some(ref path) = hwmon_path {
@@ -155,54 +360,13 @@ pub(crate) fn read_gpu_data(
                 }
             }
 
-            if let Some(ref rapl_path) = rapl_uncore_path {
-                if let Ok(current_e) = read_u64(rapl_path) {
-                    let now_t = Instant::now();
-                    if let Some(ref mut gpt) = intel_gpu_tracker {
-                        let elapsed = now_t.duration_since(gpt.last_time).as_secs_f32();
-                        if elapsed > 0.1 {
-                            let delta = current_e.saturating_sub(gpt.last_energy);
-                            let w = delta as f32 / elapsed / 1_000_000.0;
-                            if w > 0.1 && w < 100.0 {
-                                data.watt = w;
-                            }
-                        }
-                        gpt.last_energy = current_e;
-                        gpt.last_time = now_t;
-                    } else {
-                        *intel_gpu_tracker = Some(GpuPowerTracker {
-                            last_energy: current_e,
-                            last_time: now_t,
-                        });
-                    }
-                }
-            } else if let Some(ref path) = hwmon_path {
-                let energy_path = format!("{}/energy1_input", path);
-                if let Ok(current_e) = read_u64(&energy_path) {
-                    let now_t = Instant::now();
-                    if let Some(ref mut gpt) = intel_gpu_tracker {
-                        let elapsed = now_t.duration_since(gpt.last_time).as_secs_f32();
-                        if elapsed > 0.1 {
-                            let delta = current_e.saturating_sub(gpt.last_energy);
-                            let w = delta as f32 / elapsed / 1_000_000.0;
-                            if w > 0.5 && w < 300.0 {
-                                data.watt = w;
-                            }
-                        }
-                        gpt.last_energy = current_e;
-                        gpt.last_time = now_t;
-                    } else {
-                        *intel_gpu_tracker = Some(GpuPowerTracker {
-                            last_energy: current_e,
-                            last_time: now_t,
-                        });
-                    }
-                }
+            data.watt_in_cpu_package = matches!(power, Some(IntelPower::RaplUncore(_)));
+            if let Some(meter) = &mut state.intel_energy {
+                data.watt = meter.take_watts().unwrap_or(0.0);
             }
 
-            if let Some(tracker) = intel_fdinfo_tracker {
-                let info = tracker.sample();
-                data.media_procs = info.media_procs;
+            if let Some(tracker) = &mut state.intel_fdinfo {
+                data.media_procs = tracker.sample().into_media_procs();
             }
         }
         GpuBackend::None => {}
